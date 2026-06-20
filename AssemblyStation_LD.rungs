@@ -1,0 +1,175 @@
+version: 4
+origin: studio
+aoi:
+  name: AssemblyStation_LD
+  description: Automated conveyor stop, pneumatic clamping, and riveting sequence with safety interlocks.
+  tags:
+    input:
+      - name: MasterStart
+        description: Pushbutton to enable the station sequence (NO)
+        dataType: BOOL
+      - name: PartPresent
+        description: Photoelectric sensor detecting a part at the work position (NO)
+        dataType: BOOL
+      - name: ClampExtended
+        description: Magnetic reed proximity sensor - Clamp piston forward (NO)
+        dataType: BOOL
+      - name: ClampRetracted
+        description: Magnetic reed proximity sensor - Clamp piston back (NO)
+        dataType: BOOL
+      - name: RivetExtended
+        description: Magnetic reed proximity sensor - Rivet tool down (NO)
+        dataType: BOOL
+      - name: RivetRetracted
+        description: Magnetic reed proximity sensor - Rivet tool up (NO)
+        dataType: BOOL
+      - name: EstopOK
+        description: Emergency Stop circuit status (NC, True when safe)
+        dataType: BOOL
+    output:
+      - name: ConveyorRun
+        description: Digital output to VFD/Motor contactor to run the conveyor
+        dataType: BOOL
+      - name: ClampSol
+        description: Digital output to 5/2 pneumatic valve solenoid for clamping
+        dataType: BOOL
+      - name: RivetSol
+        description: Digital output to 5/2 pneumatic valve solenoid for riveting stroke
+        dataType: BOOL
+      - name: CycleComplete
+        description: Status pilot light and handshake bit for upstream PLC line control
+        dataType: BOOL
+      - name: CycleFault
+        description: General station fault (sequence timeout or hardware mismatch)
+        dataType: BOOL
+    local:
+      - name: SequenceStep
+        description: Current index of the sequential control state machine
+        dataType: REAL
+      - name: StepTimer
+        description: Accumulated time in milliseconds for the active process step
+        dataType: REAL
+      - name: TimeoutLimit
+        description: Maximum allowed time in milliseconds per step before throwing a fault
+        dataType: REAL
+        defaultValue: 5000.0
+      - name: SystemReady
+        description: Internal control relay indicating cycle is armed and safe
+        dataType: BOOL
+  routines:
+    Logic:
+      type: ld
+      content: |-
+        XIC(EstopOK)XIC(MasterStart)OTE(SystemReady);
+        XIC(SystemReady)[SequenceStep = 0.0]XIC(PartPresent)ADD(SequenceStep,10.0,SequenceStep);
+        XIC(SystemReady)[SequenceStep = 10.0]XIC(ClampExtended)ADD(SequenceStep,10.0,SequenceStep);
+        XIC(SystemReady)[SequenceStep = 20.0]XIC(RivetExtended)ADD(SequenceStep,10.0,SequenceStep);
+        XIC(SystemReady)[SequenceStep = 30.0]XIC(RivetRetracted)ADD(SequenceStep,10.0,SequenceStep);
+        XIC(SystemReady)[SequenceStep = 40.0]XIC(ClampRetracted)ADD(SequenceStep,10.0,SequenceStep);
+        XIC(SystemReady)[SequenceStep = 50.0]XIO(PartPresent)ADD(0.0,0.0,SequenceStep);
+        XIC(SystemReady)[SequenceStep > 0.0][SequenceStep <> 50.0]ADD(StepTimer,10.0,StepTimer);
+        XIC(SystemReady)[SequenceStep = 0.0]ADD(0.0,0.0,StepTimer);
+        XIC(SystemReady)[StepTimer > TimeoutLimit]OTE(CycleFault);
+        XIO(EstopOK)XIC(CycleFault)ADD(0.0,0.0,SequenceStep);
+        XIC(SystemReady)[SequenceStep = 0.0]XIO(PartPresent)XIO(CycleFault)OTE(ConveyorRun);
+        XIC(SystemReady)[[SequenceStep = 10.0] , [SequenceStep = 20.0] , [SequenceStep = 30.0]]XIO(CycleFault)OTE(ClampSol);
+        XIC(SystemReady)[SequenceStep = 20.0]XIO(CycleFault)OTE(RivetSol);
+        XIC(SystemReady)[SequenceStep = 50.0]OTE(CycleComplete);
+
+tests: |
+  - name: 1. Conveyor runs when system is ready and no part is present
+    steps:
+      - in:
+          EstopOK: 1
+          MasterStart: 1
+          PartPresent: 0
+          SequenceStep: 0.0
+        advance:
+          scans: 1
+        expect:
+          ConveyorRun: 1
+          SequenceStep: 0.0
+
+  - name: 2. Part arrives, conveyor stops, and sequence advances to clamping (Step 10)
+    steps:
+      - in:
+          EstopOK: 1
+          MasterStart: 1
+          PartPresent: 1
+          SequenceStep: 0.0
+        advance:
+          scans: 1
+        expect:
+          ConveyorRun: 0
+          ClampSol: 1
+          SequenceStep: 10.0
+
+  - name: 3. Clamp fully extends, sequence fires riveting tool (Step 20)
+    steps:
+      - in:
+          EstopOK: 1
+          SystemReady: 1
+          SequenceStep: 10.0
+          ClampExtended: 1
+        advance:
+          scans: 1
+        expect:
+          ClampSol: 1
+          RivetSol: 1
+          SequenceStep: 20.0
+
+  - name: 4. Rivet tool reaches bottom, triggers retraction sequence (Step 30)
+    steps:
+      - in:
+          EstopOK: 1
+          SystemReady: 1
+          SequenceStep: 20.0
+          ClampExtended: 1
+          RivetExtended: 1
+        advance:
+          scans: 1
+        expect:
+          ClampSol: 1
+          RivetSol: 0
+          SequenceStep: 30.0
+
+  - name: 5. Rivet tool returns to home, opens the clamp (Step 40)
+    steps:
+      - in:
+          EstopOK: 1
+          SystemReady: 1
+          SequenceStep: 30.0
+          ClampExtended: 1
+          RivetRetracted: 1
+        advance:
+          scans: 1
+        expect:
+          ClampSol: 0
+          RivetSol: 0
+          SequenceStep: 40.0
+
+  - name: 6. Clamp retracts fully, station flags cycle complete (Step 50)
+    steps:
+      - in:
+          EstopOK: 1
+          SystemReady: 1
+          SequenceStep: 40.0
+          ClampRetracted: 1
+        advance:
+          scans: 1
+        expect:
+          CycleComplete: 1
+          SequenceStep: 50.0
+
+  - name: 7. Station triggers sequence timeout fault if hardware gets stuck
+    steps:
+      - in:
+          EstopOK: 1
+          SystemReady: 1
+          SequenceStep: 10.0
+          ClampExtended: 0
+          StepTimer: 5010.0
+        advance:
+          scans: 1
+        expect:
+          CycleFault: 1
